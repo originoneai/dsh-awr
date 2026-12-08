@@ -103,7 +103,7 @@ test('two conversations on different projects each reach only their own, whateve
 })
 
 test('the awr tool passes the command through and asks for text only for help', async () => {
-  const awr = scripted({ work: () => ({ ok: true }), help: () => ({ output: 'Usage: awr' }) })
+  const awr = scripted({ work: () => ({ ok: true }), session: () => ({ output: 'Usage: awr session' }), help: () => ({ output: 'Usage: awr' }) })
   const { run } = createAwrTools({ awr, bindings: bindingsOf({ c1: bindingOf() }) })
   assert.equal(run.name, RUN_TOOL)
   assert.deepEqual(await run.execute({ args: ['work', 'show', 'W-1'] }, { agent: agentOf('c1') }), { ok: true })
@@ -113,6 +113,15 @@ test('the awr tool passes the command through and asks for text only for help', 
   assert.equal(awr.calls.at(-1).options.text, true)
   await run.execute({ args: ['work', 'prepare', '--help'] }, { agent: agentOf('c1') })
   assert.equal(awr.calls.at(-1).options.text, true)
+  // A subcommand's own help (`awr work help <group>`) prints the same text; asking for it as JSON stops
+  // awr for the project, so it has to be recognised as help too.
+  await run.execute({ args: ['work', 'help', 'lifecycle'] }, { agent: agentOf('c1') })
+  assert.equal(awr.calls.at(-1).options.text, true)
+  await run.execute({ args: ['session', 'help'] }, { agent: agentOf('c1') })
+  assert.equal(awr.calls.at(-1).options.text, true)
+  // A value that reads "help" is not a request for help text.
+  await run.execute({ args: ['work', 'progress', 'W-1', '--reason', 'help'] }, { agent: agentOf('c1') })
+  assert.equal(awr.calls.at(-1).options.text, undefined)
   assert.ok(awr.calls.every((call) => call.options.timeoutMs < 120_000), 'awr gives up before DSH does')
 })
 
@@ -224,6 +233,8 @@ test('registration works without inject, and does nothing without the tools serv
 const here = dirname(fileURLToPath(import.meta.url))
 const lab = join(here, '..', '.local', 'awr-lab', 'bin', 'awr')
 const real = existsSync(lab) ? test : test.skip
+// A fake awr is a shell script, so these run wherever the plugin itself is developed and released.
+const posix = process.platform === 'win32' ? test.skip : test
 
 real('against the real awr: two projects, each conversation sees only its own, and help comes back as text', async (t) => {
   const state = mkdtempSync(join(tmpdir(), 'dsh-awr-tools-state-'))
@@ -284,5 +295,25 @@ real('a fake awr that prints text for a command the model chose does not stop th
   const { run } = createAwrTools({ awr, bindings: bindingsOf({ c1: bindingOf({ projectRoot: root }) }) })
   assert.deepEqual(await run.execute({ args: ['thing', '--help'] }, { agent: agentOf('c1') }), { output: 'Usage: awr thing' })
   assert.deepEqual(await run.execute({ args: ['thing'] }, { agent: agentOf('c1') }), { ok: true })
+  assert.equal(awr.stoppedError(root), undefined)
+})
+
+posix('a subcommand help listing does not stop the project', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-awr-tools-nested-help-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  // `awr work help lifecycle` prints its command list as text, exactly as `--help` does. Taking that for
+  // broken output used to stop awr for the project, so every later call in the conversation failed too.
+  writeFileSync(
+    join(dir, 'awr'),
+    `#!/bin/sh\ncase "$*" in\n  *"runtime binding"*) printf '%s' '{"program":{"version":"0.7.0"},"schema_version":14,"read_only":true,"version":1}';;\n  *"work help"*) printf 'Lifecycle\\n  cancel   Cancel work and release its claims\\n';;\n  *) printf '%s' '{"ok":true}';;\nesac\n`,
+  )
+  chmodSync(join(dir, 'awr'), 0o755)
+  const root = mkdtempSync(join(tmpdir(), 'dsh-awr-tools-nested-help-proj-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const awr = createAwr({ env: { PATH: dir } })
+  const { run } = createAwrTools({ awr, bindings: bindingsOf({ c1: bindingOf({ projectRoot: root }) }) })
+  const help = await run.execute({ args: ['work', 'help', 'lifecycle'] }, { agent: agentOf('c1') })
+  assert.match(help.output, /Cancel work/)
+  assert.deepEqual(await run.execute({ args: ['status'] }, { agent: agentOf('c1') }), { ok: true })
   assert.equal(awr.stoppedError(root), undefined)
 })
